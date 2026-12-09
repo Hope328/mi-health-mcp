@@ -22,7 +22,10 @@ const LOGIN_USER_AGENT =
   "SDKV/5.3.0.release.68 CPN/com.mi.health PassportSDK/";
 
 const MAX_RESPONSE_BYTES = 1024 * 1024;
-const CST_OFFSET_SECONDS = 8 * 60 * 60;
+// Brisbane is UTC+10 year-round (Queensland has no daylight saving),
+// so a fixed +10h offset is correct for date boundaries here.
+// Previously CST (UTC+8): dates/sleep near midnight were cut a day early.
+const BRISBANE_OFFSET_SECONDS = 10 * 60 * 60;
 
 export class XiaomiError extends Error {}
 
@@ -291,7 +294,14 @@ function responseResult(response) {
     : {};
 }
 
-async function firstRelative(env, fetchImpl) {
+// Resolve ONLY the logged-in account holder from the relatives list.
+// Previously this took relatives[0] unconditionally, which could return
+// someone else's steps/sleep. There is deliberately NO fallback to the
+// first entry: if the account holder is not in the list, fail loudly so
+// Muse never silently reports another person's data. The self-API
+// fallback (get_fitness_data_by_time, as used by binglua/mi-fitness-mcp-cn)
+// is the next step if this error ever fires after QR login.
+async function resolveSelfRelative(env, fetchImpl) {
   const token = await requireActiveToken(env);
   const response = await encryptedRequest(
     fetchImpl,
@@ -303,12 +313,21 @@ async function firstRelative(env, fetchImpl) {
   if (!Array.isArray(relatives) || relatives.length === 0) {
     throw new XiaomiApiError("亲友列表为空");
   }
-  const relativeUid = relatives[0]?.relative_uid;
+  const selfUid = String(token.user_id ?? "");
+  const match = relatives.find(
+    (relative) => String(relative?.relative_uid ?? "") === selfUid,
+  );
+  if (!match) {
+    throw new XiaomiApiError(
+      `亲友列表里没有本人（共 ${relatives.length} 人，无一与登录账号匹配），无法只查本人数据；请确认小米运动健康亲友列表里是否有本人，或改用查本人接口`,
+    );
+  }
+  const relativeUid = match.relative_uid;
   const validUid =
     (typeof relativeUid === "number" && Number.isFinite(relativeUid)) ||
     (typeof relativeUid === "string" && /^\d+$/.test(relativeUid));
   if (!validUid) {
-    throw new XiaomiApiError("亲友列表第一项缺少有效 UID");
+    throw new XiaomiApiError("本人条目缺少有效 UID");
   }
   return { token, relativeUid };
 }
@@ -322,7 +341,7 @@ function normalizeLatestItem(item) {
 }
 
 export async function getLatestHealth(env, fetchImpl = fetch) {
-  const { token, relativeUid } = await firstRelative(env, fetchImpl);
+  const { token, relativeUid } = await resolveSelfRelative(env, fetchImpl);
   const response = await encryptedRequest(
     fetchImpl,
     token,
@@ -346,6 +365,7 @@ export async function getLatestHealth(env, fetchImpl = fetch) {
 
   return {
     relative_uid: relativeUid,
+    is_self: true,
     latest_data_time: Number(result.latest_data_time || 0),
     data: selected,
     message:
@@ -355,20 +375,21 @@ export async function getLatestHealth(env, fetchImpl = fetch) {
   };
 }
 
-function cstTodayWindow(now, days) {
-  const shifted = new Date(now + CST_OFFSET_SECONDS * 1000);
+function brisbaneTodayWindow(now, days) {
+  const shifted = new Date(now + BRISBANE_OFFSET_SECONDS * 1000);
   const utcMidnight = Date.UTC(
     shifted.getUTCFullYear(),
     shifted.getUTCMonth(),
     shifted.getUTCDate(),
   );
-  const end = Math.floor(utcMidnight / 1000) - CST_OFFSET_SECONDS + 86400 - 1;
+  const end =
+    Math.floor(utcMidnight / 1000) - BRISBANE_OFFSET_SECONDS + 86400 - 1;
   return { start: end - 86400 * days + 1, end };
 }
 
-function cstDate(timestamp) {
+function brisbaneDate(timestamp) {
   if (!Number.isFinite(timestamp) || timestamp <= 0) return null;
-  return new Date((timestamp + CST_OFFSET_SECONDS) * 1000)
+  return new Date((timestamp + BRISBANE_OFFSET_SECONDS) * 1000)
     .toISOString()
     .slice(0, 10);
 }
@@ -380,7 +401,7 @@ function normalizeSeriesItem(item) {
     value && typeof value === "object" && !Array.isArray(value)
       ? value
       : { value };
-  return { date: cstDate(time), time, ...data };
+  return { date: brisbaneDate(time), time, ...data };
 }
 
 export async function getHealthSeries(
@@ -390,8 +411,8 @@ export async function getHealthSeries(
   fetchImpl = fetch,
   now = Date.now(),
 ) {
-  const { token, relativeUid } = await firstRelative(env, fetchImpl);
-  const { start, end } = cstTodayWindow(now, days);
+  const { token, relativeUid } = await resolveSelfRelative(env, fetchImpl);
+  const { start, end } = brisbaneTodayWindow(now, days);
   const response = await encryptedRequest(
     fetchImpl,
     token,
@@ -413,6 +434,7 @@ export async function getHealthSeries(
 
   return {
     relative_uid: relativeUid,
+    is_self: true,
     metric,
     days,
     data,
