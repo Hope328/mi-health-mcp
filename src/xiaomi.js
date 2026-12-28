@@ -186,9 +186,19 @@ export async function markTokenExpired(env, reason) {
 
 export async function getAuthStatus(env) {
   const token = await loadToken(env);
+  // Report presence only; never expose credential values or contact Xiaomi.
+  const credential_fields = Object.fromEntries(
+    ["pass_token", "device_id", "user_id", "c_user_id"].map((key) => [
+      key,
+      typeof token?.[key] === "string"
+        ? token[key].trim().length > 0
+        : typeof token?.[key] === "number" && Number.isFinite(token[key]) && token[key] !== 0,
+    ]),
+  );
   if (!token) {
     return {
       token_present: false,
+      credential_fields,
       status: "missing",
       user_id: null,
       updated_at: null,
@@ -201,6 +211,7 @@ export async function getAuthStatus(env) {
   );
   return {
     token_present: true,
+    credential_fields,
     status: complete ? token.auth_state || "valid" : "incomplete",
     user_id: token.user_id || null,
     updated_at: token.updated_at || null,
