@@ -6,6 +6,7 @@ function makeEnv(token) {
   return {
     MI_HEALTH_KV: {
       async get(key) {
+        if (key.startsWith("mi_fitness_token:expired:")) return null;
         assert.equal(key, "mi_fitness_token");
         return token == null ? null : JSON.stringify(token);
       },
