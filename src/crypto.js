@@ -55,7 +55,7 @@ export function rc4Crypt(key, data, { skip = 1024 } = {}) {
 }
 
 async function digestBytes(algorithm, data) {
-  return new Uint8Array(await globalThis.crypto.subtle.digest(algorithm, data));
+  return new Uint8Array(await crypto.subtle.digest(algorithm, data));
 }
 
 async function sha1Base64(message) {
@@ -64,11 +64,11 @@ async function sha1Base64(message) {
 
 export function generateNonce({
   now = Date.now(),
-  randomBytes,
+  randomBytes = undefined,
 } = {}) {
   const random = randomBytes
     ? new Uint8Array(randomBytes)
-    : globalThis.crypto.getRandomValues(new Uint8Array(8));
+    : crypto.getRandomValues(new Uint8Array(8));
   if (random.length !== 8) throw new TypeError("nonce random part must be 8 bytes");
 
   const nonce = new Uint8Array(12);
@@ -177,8 +177,8 @@ export async function timingSafeTextEqual(provided, expected) {
     digestBytes("SHA-256", encoder.encode(String(expected))),
   ]);
 
-  if (typeof globalThis.crypto.subtle.timingSafeEqual === "function") {
-    return globalThis.crypto.subtle.timingSafeEqual(providedHash, expectedHash);
+  if (typeof crypto.subtle.timingSafeEqual === "function") {
+    return crypto.subtle.timingSafeEqual(providedHash, expectedHash);
   }
 
   let difference = 0;
