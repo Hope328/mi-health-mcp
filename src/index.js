@@ -60,7 +60,11 @@ function toolResult(value) {
 }
 
 function toolError(error) {
-  const message = String(error?.message || error || "未知错误").slice(0, 2000);
+  const reason = String(error?.message ?? "");
+  // Never forward request URLs, upstream bodies, or raw network exceptions.
+  const safe = /^(?:days 必须是 1 到 30 的整数|key 必须是字母、数字或下划线|(?:force|continuous) 必须是布尔值，且不能传入额外参数|缺少工具名|arguments 必须是 JSON 对象|本人健康数据格式异常)$/u;
+  const message = safe.test(reason) ? reason : reason.startsWith("小米凭证已过期")
+    ? "小米凭证已过期，请重新扫码登录" : "请求失败，已停止，未自动重试";
   return {
     content: [
       {
@@ -100,7 +104,7 @@ export async function handleRpc(message, env, fetchImpl = fetch) {
         capabilities: { tools: { listChanged: false } },
         serverInfo: { name: "mi-health-mcp", version: "1.0.0" },
         instructions:
-          "查询登录账号本人（小米运动健康）的数据。凭证过期时先调用 health_login_start，再轮询 health_login_poll。",
+          "查询登录账号本人（小米运动健康）的数据。凭证过期时停止。仅在本人明确要求下启动扫码和单次确认，禁止自动重试。",
       },
     };
   }

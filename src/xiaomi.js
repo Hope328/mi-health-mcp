@@ -4,6 +4,8 @@ import {
 } from "./crypto.js";
 
 export const TOKEN_KEY = "mi_fitness_token";
+// Keep the legacy credential intact for rollback.
+export const VERIFIED_KEY = TOKEN_KEY + ":verified";
 export const LOGIN_SESSION_KEY = "mi_fitness_login_session";
 
 const XIAOMI_QR_LOGIN_URL = "https://account.xiaomi.com/longPolling/loginUrl";
@@ -11,9 +13,12 @@ const STS_HEALTH_URL = "https://sts-hlth.io.mi.com/healthapp/sts";
 const HEALTH_API_BASE = "https://hlth.io.mi.com";
 const SERVICE_SID = "miothealth";
 
-const RELATIVES_LIST_PATH = "/app/v1/relatives/get_relative_list";
-const RELATIVES_LATEST_PATH = "/app/v1/relatives/get_latest_data";
-const RELATIVES_AGGREGATED_PATH = "/app/v1/relatives/get_aggregated_data";
+// Own-account data endpoints. The relatives/* endpoints are for querying
+// OTHER people's shared data; querying your own uid there fails with
+// -4002001 (non-relative), and get_relative_list returns [] for a
+// self-only account (verified live 2026-12-12). Self queries must use
+// data/* and must NOT send relative_uid.
+const SELF_AGGREGATED_PATH = "/app/v1/data/get_aggregated_fitness_data_by_time";
 
 const API_USER_AGENT = "Android-12-3.53.1-vivo-V2284A";
 const LOGIN_USER_AGENT =
@@ -136,7 +141,7 @@ function assertXiaomiUrl(value) {
     throw new XiaomiApiError("小米登录返回了无效 URL");
   }
   const allowedHost =
-    url.protocol === "https:" &&
+    url.protocol === "https:" && !url.username && !url.password && !url.port &&
     (url.hostname === "xiaomi.com" ||
       url.hostname.endsWith(".xiaomi.com") ||
       url.hostname === "mi.com" ||
@@ -160,37 +165,44 @@ function apiMessage(result) {
 }
 
 export async function loadToken(env) {
-  const raw = await requireKv(env).get(TOKEN_KEY);
+  const kv = requireKv(env);
+  const raw = (await kv.get(VERIFIED_KEY)) ?? (await kv.get(TOKEN_KEY));
   if (!raw) return null;
   try {
-    return JSON.parse(raw);
+    const token = JSON.parse(raw);
+    if (token?.auth_state !== "expired" && await requireKv(env).get(expiryKey(token))) {
+      token.auth_state = "expired";
+    }
+    return token;
   } catch {
     throw new XiaomiError("KV 中的登录凭证损坏，请重新扫码登录");
   }
 }
 
-async function saveToken(env, token) {
-  await requireKv(env).put(TOKEN_KEY, JSON.stringify(token));
+// Never rewrite the credential pointer on failure. A delayed request may
+// still be using a previous generation, even after a successful QR login.
+function expiryKey(token) {
+  return TOKEN_KEY + ":expired:" + (token.generation || token.updated_at || "legacy");
 }
 
-export async function markTokenExpired(env, reason) {
-  const token = await loadToken(env);
-  if (!token) return;
-  await saveToken(env, {
-    ...token,
-    auth_state: "expired",
-    last_checked_at: new Date().toISOString(),
-    last_error: String(reason || "小米鉴权失败"),
-  });
+export async function markTokenExpired(env, key) {
+  if (!key) return;
+  await requireKv(env).put(key, "1", { expirationTtl: 86400 * 30 });
 }
 
 export async function getAuthStatus(env) {
   const token = await loadToken(env);
+  const credential_fields = Object.fromEntries(
+    ["pass_token", "device_id", "user_id", "c_user_id"].map(key => [
+      key, typeof token?.[key] === "string" ? Boolean(token[key].trim()) :
+        Number.isSafeInteger(token?.[key]) && token[key] > 0,
+    ]),
+  );
   if (!token) {
     return {
       token_present: false,
       status: "missing",
-      user_id: null,
+      credential_fields,
       updated_at: null,
       message: "尚未登录，请调用 health_login_start",
     };
@@ -202,7 +214,7 @@ export async function getAuthStatus(env) {
   return {
     token_present: true,
     status: complete ? token.auth_state || "valid" : "incomplete",
-    user_id: token.user_id || null,
+    credential_fields,
     updated_at: token.updated_at || null,
     last_checked_at: token.last_checked_at || null,
     message:
@@ -216,7 +228,7 @@ export async function getAuthStatus(env) {
 
 async function requireActiveToken(env) {
   const token = await loadToken(env);
-  if (!token?.service_token || !token?.ssecurity) {
+  if (!token?.user_id || !token?.service_token || !token?.ssecurity) {
     throw new XiaomiAuthError("尚未登录，请先调用 health_login_start", {
       authExpired: false,
     });
@@ -244,7 +256,7 @@ async function encryptedRequest(fetchImpl, token, method, path, params) {
       serviceToken: token.service_token,
     }),
   };
-  const options = { method, headers };
+  const options = { method, headers, redirect: "manual" };
 
   if (method === "GET") {
     for (const [name, value] of Object.entries(encrypted)) {
@@ -256,7 +268,7 @@ async function encryptedRequest(fetchImpl, token, method, path, params) {
   }
 
   const response = await fetchImpl(url, options);
-  const body = await readTextLimited(response);
+  if (!response.ok) await response.body?.cancel().catch(() => {});
   if (response.status === 401 || response.status === 403) {
     throw new XiaomiAuthError(`小米鉴权失败（HTTP ${response.status}）`);
   }
@@ -264,6 +276,7 @@ async function encryptedRequest(fetchImpl, token, method, path, params) {
     throw new XiaomiApiError(`小米接口请求失败（HTTP ${response.status}）`);
   }
 
+  const body = await readTextLimited(response);
   let result;
   try {
     result = await decryptResponse(token.ssecurity, encrypted._nonce, body);
@@ -274,11 +287,11 @@ async function encryptedRequest(fetchImpl, token, method, path, params) {
     throw new XiaomiApiError("小米接口响应格式异常");
   }
 
-  const code = Number(result.code ?? -1);
+  const code = upstreamCode(result);
   if (code !== 0) {
     const message = apiMessage(result);
     throw new XiaomiApiError(
-      `小米接口错误（code=${Number.isFinite(code) ? code : "unknown"}）：${message}`,
+      `小米接口错误（code=${Number.isFinite(code) ? code : "unknown"}）`,
       {
         code: Number.isFinite(code) ? code : null,
         authExpired: authFailure(code, message),
@@ -294,82 +307,49 @@ function responseResult(response) {
     : {};
 }
 
-// Resolve ONLY the logged-in account holder from the relatives list.
-// Previously this took relatives[0] unconditionally, which could return
-// someone else's steps/sleep. There is deliberately NO fallback to the
-// first entry: if the account holder is not in the list, fail loudly so
-// Muse never silently reports another person's data. The self-API
-// fallback (get_fitness_data_by_time, as used by binglua/mi-fitness-mcp-cn)
-// is the next step if this error ever fires after QR login.
-async function resolveSelfRelative(env, fetchImpl) {
+// Query ONLY the logged-in account holder via the self data endpoints.
+// There is deliberately no relatives-list lookup and no fallback to a
+// family member: the credential in KV is the account holder's own, and
+// data/* endpoints return that account's data without relative_uid.
+async function selfToken(env) {
   const token = await requireActiveToken(env);
-  const response = await encryptedRequest(
-    fetchImpl,
-    token,
-    "GET",
-    RELATIVES_LIST_PATH,
-  );
-  const relatives = responseResult(response).relative_list;
-  if (!Array.isArray(relatives) || relatives.length === 0) {
-    throw new XiaomiApiError("亲友列表为空");
-  }
-  const selfUid = String(token.user_id ?? "");
-  const match = relatives.find(
-    (relative) => String(relative?.relative_uid ?? "") === selfUid,
-  );
-  if (!match) {
-    throw new XiaomiApiError(
-      `亲友列表里没有本人（共 ${relatives.length} 人，无一与登录账号匹配），无法只查本人数据；请确认小米运动健康亲友列表里是否有本人，或改用查本人接口`,
-    );
-  }
-  const relativeUid = match.relative_uid;
-  const validUid =
-    (typeof relativeUid === "number" && Number.isFinite(relativeUid)) ||
-    (typeof relativeUid === "string" && /^\d+$/.test(relativeUid));
-  if (!validUid) {
-    throw new XiaomiApiError("本人条目缺少有效 UID");
-  }
+  const rawUid = String(token.user_id ?? "");
+  const relativeUid = /^\d+$/.test(rawUid) && Number.isSafeInteger(Number(rawUid)) ? Number(rawUid) : rawUid;
   return { token, relativeUid };
 }
 
-function normalizeLatestItem(item) {
-  const value = parseEmbeddedValue(item?.value);
-  if (value && typeof value === "object" && !Array.isArray(value)) {
-    return { time: Number(item?.time || 0), ...value };
+async function selfRequest(fetchImpl, token, path, params) {
+  try {
+    return await encryptedRequest(fetchImpl, token, "GET", path, params);
+  } catch (error) {
+    if (error?.authExpired) error.expiryMarker = expiryKey(token);
+    throw error;
   }
-  return { time: Number(item?.time || 0), value };
 }
 
 export async function getLatestHealth(env, fetchImpl = fetch) {
-  const { token, relativeUid } = await resolveSelfRelative(env, fetchImpl);
-  const response = await encryptedRequest(
-    fetchImpl,
-    token,
-    "GET",
-    RELATIVES_LATEST_PATH,
-    { relative_uid: relativeUid },
-  );
-  const result = responseResult(response);
-  const items = Array.isArray(result.data_list) ? result.data_list : [];
-  const selected = {};
-  const outputNames = {
-    sleep: "sleep",
-    heart_rate: "heart_rate",
-    steps: "steps",
-  };
-  for (const item of items) {
-    if (outputNames[item?.key]) {
-      selected[outputNames[item.key]] = normalizeLatestItem(item);
-    }
-  }
-
+  // Use a single credential snapshot. Stop immediately on the first failure.
+  const self = await selfToken(env);
+  const now = Date.now();
+  const steps = await readSeries(self, "steps", 2, fetchImpl, now);
+  const sleep = await readSeries(self, "sleep", 2, fetchImpl, now);
+  const heart = await readSeries(self, "heart_rate", 2, fetchImpl, now);
+  const last = (series) => series.data[series.data.length - 1] || null;
+  const data = {};
+  if (last(steps)) data.steps = last(steps);
+  if (last(sleep)) data.sleep = last(sleep);
+  if (last(heart)) data.heart_rate = last(heart);
   return {
-    relative_uid: relativeUid,
+    relative_uid: steps.relative_uid,
     is_self: true,
-    latest_data_time: Number(result.latest_data_time || 0),
-    data: selected,
+    latest_data_time: Math.max(
+      last(steps)?.time || 0,
+      last(sleep)?.time || 0,
+      last(heart)?.time || 0,
+    ),
+    data,
     message:
-      Object.keys(selected).length === 0
+      Object.keys(data).length === 0
         ? "暂无睡眠、心率或步数数据（设备可能未佩戴或尚未同步）"
         : undefined,
   };
@@ -401,7 +381,7 @@ function normalizeSeriesItem(item) {
     value && typeof value === "object" && !Array.isArray(value)
       ? value
       : { value };
-  return { date: brisbaneDate(time), time, ...data };
+  return { ...data, date: brisbaneDate(time), time };
 }
 
 export async function getHealthSeries(
@@ -411,15 +391,16 @@ export async function getHealthSeries(
   fetchImpl = fetch,
   now = Date.now(),
 ) {
-  const { token, relativeUid } = await resolveSelfRelative(env, fetchImpl);
+  return readSeries(await selfToken(env), metric, days, fetchImpl, now);
+}
+
+async function readSeries({ token, relativeUid }, metric, days, fetchImpl, now) {
   const { start, end } = brisbaneTodayWindow(now, days);
-  const response = await encryptedRequest(
+  const response = await selfRequest(
     fetchImpl,
     token,
-    "GET",
-    RELATIVES_AGGREGATED_PATH,
+    SELF_AGGREGATED_PATH,
     {
-      relative_uid: relativeUid,
       key: metric,
       tag: "daily_report",
       start_time: start,
@@ -428,7 +409,8 @@ export async function getHealthSeries(
     },
   );
   const items = responseResult(response).data_list;
-  const data = (Array.isArray(items) ? items : [])
+  if (!Array.isArray(items)) throw new XiaomiApiError("本人健康数据格式异常");
+  const data = items
     .map(normalizeSeriesItem)
     .sort((left, right) => left.time - right.time);
 
@@ -445,7 +427,50 @@ export async function getHealthSeries(
   };
 }
 
-export async function startQrLogin(env, fetchImpl = fetch, now = Date.now()) {
+function upstreamCode(data) {
+  const code = data?.code;
+  if (typeof code === "string" && !/^-?\d+$/.test(code.trim())) return null;
+  if (typeof code !== "number" && typeof code !== "string") return null;
+  return Number.isSafeInteger(Number(code)) ? Number(code) : null;
+}
+
+function qrFailure(data) {
+  if (!data || typeof data !== "object" || Array.isArray(data)) return "invalid_response";
+  // Successful legacy QR responses can omit code entirely.
+  if (!Object.hasOwn(data, "code")) return null;
+  const code = upstreamCode(data);
+  if (code === null) return "invalid_code";
+  return code === 0 ? null : "upstream_error";
+}
+
+function failure(stage, outcome, http = null, code = null) {
+  return {
+    status: "failed",
+    diagnostics: { stage, outcome, http_status: http, upstream_code: code },
+    message: "登录未完成，未替换凭证。请勿自动重试。",
+  };
+}
+
+function sessionKey(session) {
+  return LOGIN_SESSION_KEY + ":closed:" + (session.id || session.created_at);
+}
+
+async function closed(env, session) {
+  return Boolean(await requireKv(env).get(sessionKey(session)));
+}
+
+async function closeSession(env, session) {
+  // A late poll must not delete a newer session. Let the QR record expire by TTL.
+  await requireKv(env).put(sessionKey(session), "1", { expirationTtl: 600 });
+}
+
+export async function startQrLogin(env, fetchImpl = fetch, now = Date.now(), { force = false } = {}) {
+  const existing = force ? null : await loadLoginSession(env);
+  if (existing?.login_url && existing.long_polling_url &&
+      Date.parse(existing.expires_at) > now && !(await closed(env, existing))) {
+    assertXiaomiUrl(existing.login_url);
+    return { status: "pending", loginUrl: existing.login_url, expires_at: existing.expires_at, reused: true };
+  }
   const deviceId = randomDeviceId();
   const url = new URL(XIAOMI_QR_LOGIN_URL);
   const params = {
@@ -476,6 +501,8 @@ export async function startQrLogin(env, fetchImpl = fetch, now = Date.now()) {
     throw new XiaomiApiError(`获取扫码登录地址失败（HTTP ${response.status}）`);
   }
   const data = parseMiResponse(body);
+  const issue = qrFailure(data);
+  if (issue) return failure("start", issue, response.status, upstreamCode(data));
   if (!data.loginUrl || !data.lp) {
     throw new XiaomiApiError("获取扫码登录地址失败：响应缺少 loginUrl 或 lp");
   }
@@ -489,6 +516,7 @@ export async function startQrLogin(env, fetchImpl = fetch, now = Date.now()) {
   const createdAt = new Date(now).toISOString();
   const expiresAt = new Date(now + timeoutSeconds * 1000).toISOString();
   const session = {
+    id: crypto.randomUUID(),
     login_url: data.loginUrl,
     long_polling_url: data.lp,
     device_id: deviceId,
@@ -505,6 +533,7 @@ export async function startQrLogin(env, fetchImpl = fetch, now = Date.now()) {
 
   return {
     status: "pending",
+    reused: false,
     loginUrl: data.loginUrl,
     expires_at: expiresAt,
     message: "请将 loginUrl 渲染为二维码并用小米账号 App 扫描",
@@ -532,21 +561,22 @@ async function extractServiceToken(fetchImpl, location, cookies) {
     },
   });
   await response.body?.cancel();
+  checkExchange(response);
   const responseCookies = extractCookies(response.headers);
-  const redirectLocation = response.headers.get("location");
-  const candidateUrls = [url.toString(), redirectLocation].filter(Boolean);
-  let serviceToken = responseCookies.serviceToken || cookies.serviceToken || "";
-  for (const candidate of candidateUrls) {
-    try {
-      serviceToken ||= new URL(candidate, url).searchParams.get("serviceToken") || "";
-    } catch {
-      // Ignore malformed optional redirect locations.
-    }
+  const redirect = response.headers.get("location");
+  let serviceToken = responseCookies.serviceToken;
+  if (redirect) {
+    const next = assertXiaomiUrl(new URL(redirect, url));
+    serviceToken ||= next.searchParams.get("serviceToken");
   }
-  if (!serviceToken) {
-    throw new XiaomiApiError("扫码成功，但未能取得 serviceToken");
-  }
+  if (!serviceToken?.trim()) throw new XiaomiApiError("未取得新的登录凭证");
   return { serviceToken, cookies: { ...cookies, ...responseCookies } };
+}
+
+function checkExchange(response) {
+  if (!response.ok && ![301, 302, 303, 307, 308].includes(response.status)) {
+    throw new XiaomiApiError("登录回调失败", { code: response.status });
+  }
 }
 
 async function exchangeSts(fetchImpl, deviceId, cookies, now) {
@@ -563,113 +593,104 @@ async function exchangeSts(fetchImpl, deviceId, cookies, now) {
   for (const [name, value] of Object.entries(params)) {
     url.searchParams.set(name, value);
   }
-  try {
-    const response = await fetchImpl(url, {
-      method: "GET",
-      redirect: "manual",
-      headers: {
-        "User-Agent": LOGIN_USER_AGENT,
-        Cookie: cookieHeader(cookies),
-      },
-    });
-    await response.body?.cancel();
-  } catch {
-    // The reference client treats STS exchange as best-effort.
-  }
+  const response = await fetchImpl(url, {
+    method: "GET",
+    redirect: "manual",
+    headers: { "User-Agent": LOGIN_USER_AGENT, Cookie: cookieHeader(cookies) },
+  });
+  await response.body?.cancel();
+  checkExchange(response);
 }
 
-export async function pollQrLogin(env, fetchImpl = fetch, now = Date.now()) {
+export async function pollQrLogin(env, fetchImpl = fetch, now = Date.now(), { continuous = false } = {}) {
   const session = await loadLoginSession(env);
-  if (!session) {
-    return {
-      status: "missing",
-      message: "没有待处理的扫码登录，请先调用 health_login_start",
-    };
-  }
-  if (Date.parse(session.expires_at) <= now) {
-    await requireKv(env).delete(LOGIN_SESSION_KEY);
-    return {
-      status: "expired",
-      message: "二维码已过期，请重新调用 health_login_start",
-    };
-  }
+  if (!session) return { status: "missing" };
+  const deadline = Date.parse(session.expires_at);
+  if (!Number.isFinite(deadline) || deadline <= now) return { status: "expired" };
+  if (await closed(env, session)) return { status: "closed" };
 
-  const pollUrl = assertXiaomiUrl(session.long_polling_url);
-  let response;
+  const started = Date.now();
+  const clock = () => now + (Date.now() - started);
+  const active = async () => {
+    const current = await loadLoginSession(env);
+    return current && sessionKey(current) === sessionKey(session) &&
+      current.long_polling_url === session.long_polling_url && !(await closed(env, session));
+  };
+  const stop = async (result) => {
+    await closeSession(env, session);
+    return result;
+  };
+  let stage = "poll";
+  let http = null;
   try {
-    response = await fetchImpl(pollUrl, {
-      method: "GET",
-      redirect: "manual",
-      headers: {
-        "User-Agent": LOGIN_USER_AGENT,
-        Cookie: cookieHeader(session.cookies || {}),
-      },
-      // 小米 lp 是长轮询会挂起数分钟，worker 侧 25 秒主动断开，
-      // 把长等待变成客户端多次短轮询，避免边缘超时 529
-      signal: AbortSignal.timeout(25_000),
+    const wait = Math.max(1, Math.min(continuous ? 300000 : 25000, deadline - clock()));
+    const response = await fetchImpl(assertXiaomiUrl(session.long_polling_url), {
+      method: "GET", redirect: "manual",
+      headers: { "User-Agent": LOGIN_USER_AGENT, Cookie: cookieHeader(session.cookies || {}) },
+      signal: AbortSignal.timeout(wait),
     });
+    http = response.status;
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      return stop(failure(stage, "http_error", http));
+    }
+    const data = parseMiResponse(await readTextLimited(response));
+    if (clock() >= deadline) return stop({ status: "expired" });
+    const issue = qrFailure(data);
+    if (issue) return stop(failure(stage, issue, http, upstreamCode(data)));
+    if (data.status === "pending" && !data.ssecurity && !data.location && !data.userId) {
+      return { status: "pending", diagnostics: { stage, outcome: "waiting" } };
+    }
+    const nonempty = value => typeof value === "string" && Boolean(value.trim());
+    if (!nonempty(data.ssecurity) || !nonempty(data.location) ||
+        !(nonempty(data.userId) || (Number.isSafeInteger(data.userId) && data.userId > 0))) {
+      return stop(failure(stage, "incomplete", http, upstreamCode(data)));
+    }
+    if (!(await active())) return { status: "superseded" };
+    const prior = await loadToken(env);
+    if (prior?.user_id && String(prior.user_id) !== String(data.userId)) {
+      return stop(failure(stage, "account_mismatch"));
+    }
+    const cookies = {
+      ...session.cookies, ...extractCookies(response.headers),
+      deviceId: session.device_id, userId: String(data.userId), passToken: data.passToken || "",
+    };
+    stage = "callback";
+    const extracted = await extractServiceToken(fetchImpl, data.location, cookies);
+    stage = "sts";
+    await exchangeSts(fetchImpl, session.device_id, extracted.cookies, clock());
+    const token = {
+      user_id: String(data.userId), c_user_id: data.cUserId || extracted.cookies.cUserId || "",
+      service_token: extracted.serviceToken, ssecurity: data.ssecurity,
+      pass_token: data.passToken || "", device_id: session.device_id,
+      generation: crypto.randomUUID(), auth_state: "valid",
+      updated_at: new Date(clock()).toISOString(), last_error: null,
+    };
+
+    // A successful callback alone does not prove that miothealth accepts the session.
+    stage = "verify_steps";
+    const probe = await readSeries({ token, relativeUid: token.user_id }, "steps", 1, fetchImpl, clock());
+    token.last_checked_at = new Date(clock()).toISOString();
+    stage = "commit";
+    if (clock() >= deadline) return stop({ status: "expired" });
+    if (!(await active())) return { status: "superseded" };
+    const latest = await loadToken(env);
+    if (latest?.generation !== prior?.generation || latest?.updated_at !== prior?.updated_at) {
+      return stop({ status: "superseded" });
+    }
+    await closeSession(env, session);
+    await requireKv(env).put(VERIFIED_KEY, JSON.stringify(token));
+    return { status: "success", updated_at: token.updated_at, steps_records: probe.data.length };
   } catch (error) {
-    if (error?.name === "TimeoutError" || error?.name === "AbortError") {
+    if (stage === "poll" && ["TimeoutError", "AbortError"].includes(error?.name)) {
       return {
-        status: "pending",
-        message: "等待扫码确认中，请稍后再次调用 health_login_poll",
+        status: clock() >= deadline ? "expired" : "timeout",
+        diagnostics: { stage, outcome: "timeout" },
       };
     }
-    throw error;
+    const status = ["callback", "sts"].includes(stage) ? error?.code : null;
+    const outcome = error?.authExpired ? "auth_rejected" :
+      error instanceof XiaomiError ? "invalid_response" : "request_failed";
+    return stop(failure(stage, outcome, status));
   }
-  if (!response.ok) {
-    return {
-      status: "pending",
-      message: "尚未确认扫码，请稍后再次调用 health_login_poll",
-    };
-  }
-  const body = await readTextLimited(response);
-  const data = parseMiResponse(body);
-  if (!data.ssecurity || !data.userId || !data.location) {
-    return {
-      status: "pending",
-      message: "尚未确认扫码，请稍后再次调用 health_login_poll",
-    };
-  }
-
-  const cookies = {
-    ...(session.cookies || {}),
-    ...extractCookies(response.headers),
-    deviceId: session.device_id,
-    userId: String(data.userId),
-    passToken: data.passToken || "",
-  };
-  const extracted = await extractServiceToken(
-    fetchImpl,
-    data.location,
-    cookies,
-  );
-  const updatedAt = new Date(now).toISOString();
-  const token = {
-    user_id: String(data.userId),
-    c_user_id: data.cUserId || "",
-    service_token: extracted.serviceToken,
-    ssecurity: data.ssecurity,
-    pass_token: data.passToken || "",
-    device_id: session.device_id,
-    auth_state: "valid",
-    updated_at: updatedAt,
-    last_checked_at: null,
-    last_error: null,
-  };
-
-  await exchangeSts(
-    fetchImpl,
-    session.device_id,
-    extracted.cookies,
-    now,
-  );
-  await saveToken(env, token);
-  await requireKv(env).delete(LOGIN_SESSION_KEY);
-  return {
-    status: "success",
-    user_id: token.user_id,
-    updated_at: updatedAt,
-    message: "扫码登录成功，凭证已写入 KV",
-  };
 }
