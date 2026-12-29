@@ -1,4 +1,4 @@
-// Hope OS adapter. Only the private scheduled handler can fetch data.
+// Hope OS adapter for the private scheduled handler and owner-authorized imports.
 // Keep the existing version history and never publish an all-null day.
 async function syncFitnessDays(env, now = Date.now()) {
   const report = {state:"source_unavailable", auth:"unavailable", added:0, updated:0, unchanged:0, missing:0, conflicts:0};
