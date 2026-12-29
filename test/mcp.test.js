@@ -171,7 +171,8 @@ test("health_auth_status reports metadata without exposing credentials", async (
     credential_fields: { pass_token: true, device_id: true, user_id: true, c_user_id: true },
     updated_at: "2026-08-24T08:00:00.000Z",
     last_checked_at: null,
-    message: "凭证已就绪",
+    expiry_source: null,
+    message: "本地凭证完整，本次未联网验证",
   });
   assert.doesNotMatch(JSON.stringify(result.json), /service-token-secret|pass-token-secret|c-user-secret/);
 });
@@ -549,3 +550,120 @@ test("QR creation refuses a nonzero code even when a link was supplied", async (
   assert.equal(JSON.parse(await h.kv.get(LOGIN_SESSION_KEY)).id, "test-session");
   await h.unchanged();
 });
+
+const SERIES = "/app/v1/data/get_aggregated_fitness_data_by_time";
+const rpc = (name, extra = {}) => ({
+  jsonrpc: "2.0", id: 101, method: "tools/call", params: {name, ...extra},
+});
+
+for (const [label, reply, expected] of [
+  ["HTTP 403", () => new Response("PRIVATE_MARKER", {status:403}), "access_denied"],
+  ["API 403", () => ({ code:403, message:"authentication forbidden PRIVATE_MARKER" }), "access_denied"],
+  ["login system unavailable", () => ({ code:503, msg:"登录服务暂时不可用 PRIVATE_MARKER" }), "upstream_error"],
+  ["rate limit", () => ({ code:429, message:"token bucket empty PRIVATE_MARKER" }), "rate_limited"],
+  ["unrelated expired cursor", () => ({ code:400, message:"cursor expired PRIVATE_MARKER" }), "upstream_error"],
+  ["network 503", () => new Response("PRIVATE_MARKER",{status:503}), "upstream_error"],
+  ["unknown status", () => ({ code:null, message:"认证服务异常 PRIVATE_MARKER" }), "upstream_error"],
+]) {
+  test(label + " stops this read without expiring the whole session", async () => {
+    const original = JSON.stringify(tokenRecord({generation:"previous"}));
+    const kv = new MemoryKv({[VERIFIED_KEY]:original});
+    const fetchImpl = encryptedApiMock({[SERIES]:reply});
+    const worker = createWorker({fetchImpl});
+    const env = envWithKv(kv);
+    const {json} = await callMcp(worker, env, rpc("health_steps"));
+    assert.equal(json.result.isError,true);
+    assert.equal(fetchImpl.calls.length,1);
+    assert.equal((await getAuthStatus(env)).status,"valid");
+    assert.deepEqual([...kv.values],[[VERIFIED_KEY,original]]);
+    assert.doesNotMatch(JSON.stringify(json),/PRIVATE_MARKER|pass-token-secret|service-token-secret/);
+    assert.equal(JSON.parse(json.result.content[0].text).reason,expected);
+  });
+}
+
+for (const name of ["health_login_start","health_login_poll"]) {
+  for (const value of [false, 0, "", null]) {
+    test(name + " rejects explicit " + JSON.stringify(value) + " before any I/O", async () => {
+      let calls = 0;
+      const worker = createWorker({fetchImpl:async () => {calls++; throw new Error("unexpected");}});
+      const kv = new MemoryKv(name.endsWith("poll") ? {[LOGIN_SESSION_KEY]:JSON.stringify(session())} : {});
+      const before = [...kv.values];
+      const {json} = await callMcp(worker, envWithKv(kv), rpc(name,{arguments:value}));
+      assert.equal(calls,0);
+      assert.deepEqual([...kv.values],before);
+      assert.equal(json.result.isError,true);
+      assert.match(json.result.content[0].text,/arguments/);
+    });
+  }
+  test(name + " accepts omitted arguments", async () => {
+    const kv = new MemoryKv({[LOGIN_SESSION_KEY]: JSON.stringify(session())});
+    let calls = 0;
+    const worker = createWorker({fetchImpl: async () => {
+      calls++;
+      return Response.json({status:"pending"});
+    }});
+    const {json} = await callMcp(worker, envWithKv(kv), rpc(name));
+    assert.equal(JSON.parse(json.result.content[0].text).status,"pending");
+    assert.equal(calls, name.endsWith("poll") ? 1 : 0);
+    assert.equal(await kv.get(VERIFIED_KEY), null);
+  });
+}
+
+for (const source of ["local_marker","stored_state"]) {
+  test("status reports " + source + " without reviving or rewriting an expired session", async () => {
+    const original = tokenRecord({
+      auth_state: source === "stored_state" ? "expired" : "valid",
+      generation: "PRIVATE_MARKER",
+    });
+    const kv = new MemoryKv({[TOKEN_KEY]: JSON.stringify(original)});
+    if (source === "local_marker") await kv.put(TOKEN_KEY + ":expired:PRIVATE_MARKER","1");
+    const before = [...kv.values];
+    let calls = 0;
+    const worker = createWorker({fetchImpl: async () => {calls++; throw new Error("unexpected");}});
+    const env = envWithKv(kv);
+    const {json} = await callMcp(worker,env,rpc("health_auth_status"));
+    const result = JSON.parse(json.result.content[0].text);
+    assert.equal(result.expiry_source,source);
+    assert.equal(result.status,"expired");
+    assert.doesNotMatch(JSON.stringify(json),/PRIVATE_MARKER|pass-token-secret|account-user/);
+    for (const name of ["health_steps","health_sleep"]) {
+      assert.equal((await callMcp(worker,env,rpc(name))).json.result.isError,true);
+    }
+    assert.equal(calls,0);
+    assert.deepEqual([...kv.values],before);
+  });
+}
+
+for (const code of [401, 70001, 70002, 70014]) {
+  test("existing rejection code " + code + " stops later reads of this generation", async () => {
+    const kv = new MemoryKv({[VERIFIED_KEY]:JSON.stringify(tokenRecord())});
+    const env = envWithKv(kv);
+    const fetchImpl = encryptedApiMock({[SERIES]:{code:String(code),message:"PRIVATE_MARKER"}});
+    const worker = createWorker({fetchImpl});
+    for (const name of ["health_steps","health_sleep"]) {
+      const {json} = await callMcp(worker,env,rpc(name));
+      assert.equal(json.result.isError,true);
+      assert.doesNotMatch(JSON.stringify(json),/PRIVATE_MARKER/);
+    }
+    assert.equal(fetchImpl.calls.length,1);
+    assert.equal((await getAuthStatus(env)).expiry_source,"local_marker");
+    assert.equal(await kv.get(VERIFIED_KEY),JSON.stringify(tokenRecord()));
+  });
+}
+
+for (const [code, reason] of [[403,"access_denied"],[429,"rate_limited"]]) {
+  test("post-login check reports " + reason + " without touching the old login", async () => {
+    const h = harness(i => {
+      if (i === 1) return Response.json(authorized);
+      if (i === 4) return new Response("PRIVATE_MARKER", {status:code});
+      return new Response(null,{status:302,headers:{"Set-Cookie":"serviceToken=PRIVATE_MARKER"}});
+    });
+    const result = await h.run();
+    assert.equal(result.status,"failed");
+    assert.equal(result.diagnostics.stage,"verify_steps");
+    assert.equal(result.diagnostics.outcome,reason);
+    assert.equal(h.calls.length,4);
+    await h.unchanged();
+    assert.equal((await h.run("auth_status")).status,"valid");
+  });
+}

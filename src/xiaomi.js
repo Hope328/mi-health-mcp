@@ -150,33 +150,31 @@ function assertXiaomiUrl(value) {
   return url;
 }
 
-function authFailure(code, message) {
-  if ([401, 403, 70001, 70002, 70014].includes(code)) return true;
-  return /auth|token|login|credential|expired|鉴权|认证|登录|过期|失效/i.test(message);
-}
-
-function apiMessage(result) {
-  for (const key of ["message", "msg", "desc", "description"]) {
-    if (typeof result?.[key] === "string" && result[key].trim()) {
-      return result[key].trim();
-    }
-  }
-  return "未知错误";
+// Only explicit authentication failures can poison a whole session.
+// 403 is a denied request. A free-text error may refer to an unrelated token.
+function authFailure(code) {
+  return [401, 70001, 70002, 70014].includes(code);
 }
 
 export async function loadToken(env) {
   const kv = requireKv(env);
   const raw = (await kv.get(VERIFIED_KEY)) ?? (await kv.get(TOKEN_KEY));
   if (!raw) return null;
+  let token;
   try {
-    const token = JSON.parse(raw);
-    if (token?.auth_state !== "expired" && await requireKv(env).get(expiryKey(token))) {
-      token.auth_state = "expired";
-    }
-    return token;
+    token = JSON.parse(raw);
+    if (!token || typeof token !== "object" || Array.isArray(token)) throw new TypeError();
   } catch {
-    throw new XiaomiError("KV 中的登录凭证损坏，请重新扫码登录");
+    throw new XiaomiError("KV 中的登录凭证损坏");
   }
+  // KV outages must not be misdiagnosed as corrupted credentials.
+  if (token.auth_state === "expired") {
+    token.expiry_source = "stored_state";
+  } else if (await kv.get(expiryKey(token))) {
+    token.auth_state = "expired";
+    token.expiry_source = "local_marker";
+  }
+  return token;
 }
 
 // Never rewrite the credential pointer on failure. A delayed request may
@@ -214,14 +212,15 @@ export async function getAuthStatus(env) {
   return {
     token_present: true,
     status: complete ? token.auth_state || "valid" : "incomplete",
+    expiry_source: token.auth_state === "expired" ? token.expiry_source : null,
     credential_fields,
     updated_at: token.updated_at || null,
     last_checked_at: token.last_checked_at || null,
     message:
       token.auth_state === "expired"
-        ? "凭证已过期，请重新扫码登录"
+        ? "本地记录已标记过期，未向小米重新验证"
         : complete
-          ? "凭证已就绪"
+          ? "本地凭证完整，本次未联网验证"
           : "凭证不完整，请重新扫码登录",
   };
 }
@@ -269,11 +268,11 @@ async function encryptedRequest(fetchImpl, token, method, path, params) {
 
   const response = await fetchImpl(url, options);
   if (!response.ok) await response.body?.cancel().catch(() => {});
-  if (response.status === 401 || response.status === 403) {
+  if (response.status === 401) {
     throw new XiaomiAuthError(`小米鉴权失败（HTTP ${response.status}）`);
   }
   if (!response.ok) {
-    throw new XiaomiApiError(`小米接口请求失败（HTTP ${response.status}）`);
+    throw new XiaomiApiError("小米接口请求失败", {code: response.status});
   }
 
   const body = await readTextLimited(response);
@@ -289,12 +288,11 @@ async function encryptedRequest(fetchImpl, token, method, path, params) {
 
   const code = upstreamCode(result);
   if (code !== 0) {
-    const message = apiMessage(result);
     throw new XiaomiApiError(
       `小米接口错误（code=${Number.isFinite(code) ? code : "unknown"}）`,
       {
         code: Number.isFinite(code) ? code : null,
-        authExpired: authFailure(code, message),
+        authExpired: authFailure(code),
       },
     );
   }
@@ -690,6 +688,8 @@ export async function pollQrLogin(env, fetchImpl = fetch, now = Date.now(), { co
     }
     const status = ["callback", "sts"].includes(stage) ? error?.code : null;
     const outcome = error?.authExpired ? "auth_rejected" :
+      stage === "verify_steps" && error instanceof XiaomiApiError && error.code === 403 ? "access_denied" :
+      stage === "verify_steps" && error instanceof XiaomiApiError && error.code === 429 ? "rate_limited" :
       error instanceof XiaomiError ? "invalid_response" : "request_failed";
     return stop(failure(stage, outcome, status));
   }

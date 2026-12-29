@@ -1,5 +1,6 @@
 import { timingSafeTextEqual } from "./crypto.js";
 import { callTool, TOOLS } from "./tools.js";
+import { XiaomiApiError } from "./xiaomi.js";
 
 const PROTOCOL_VERSION = "2024-11-05";
 const MAX_REQUEST_BYTES = 1024 * 1024;
@@ -63,13 +64,24 @@ function toolError(error) {
   const reason = String(error?.message ?? "");
   // Never forward request URLs, upstream bodies, or raw network exceptions.
   const safe = /^(?:days 必须是 1 到 30 的整数|key 必须是字母、数字或下划线|(?:force|continuous) 必须是布尔值，且不能传入额外参数|缺少工具名|arguments 必须是 JSON 对象|本人健康数据格式异常)$/u;
-  const message = safe.test(reason) ? reason : reason.startsWith("小米凭证已过期")
+  let category;
+  let message = safe.test(reason) ? reason : reason.startsWith("小米凭证已过期")
     ? "小米凭证已过期，请重新扫码登录" : "请求失败，已停止，未自动重试";
+  if (error instanceof XiaomiApiError && !safe.test(reason)) {
+    category = "upstream_error";
+    if (error.code === 403) {
+      category = "access_denied";
+      message = "小米拒绝此次访问，已停止，未标记凭证过期";
+    } else if (error.code === 429) {
+      category = "rate_limited";
+      message = "小米限制请求频率，已停止，未自动重试";
+    }
+  }
   return {
     content: [
       {
         type: "text",
-        text: JSON.stringify({ ok: false, error: message }, null, 2),
+        text: JSON.stringify({ ok: false, error: message, reason: category }, null, 2),
       },
     ],
     isError: true,
@@ -133,7 +145,7 @@ export async function handleRpc(message, env, fetchImpl = fetch) {
     try {
       const value = await callTool(
         name,
-        params.arguments || {},
+        Object.hasOwn(params, "arguments") ? params.arguments : {},
         env,
         fetchImpl,
       );
